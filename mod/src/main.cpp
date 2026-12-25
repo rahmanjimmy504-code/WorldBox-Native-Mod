@@ -1,29 +1,34 @@
-// WorldBox 0.51.4 (725) native mod — spike build.
+// WorldBox 0.51.4 (725) native mod — spike build v2.
 //
-// Strategy: RUNTIME RESOLUTION (WBoxLoader pattern), no RVAs.
-//   1. Wait for libil2cpp.so to load, resolve the il2cpp_* API by dlsym.
-//   2. Attach to the VM, find classes by namespace+name.
-//   3. Hook methods by name with Dobby.
+// Il2CppDumper cannot dump this build (non-standard metadata header ->
+// no dump.cs), so everything is RUNTIME RESOLUTION (WBoxLoader pattern):
+//   1. Wait for libil2cpp.so, resolve the il2cpp_* API by dlsym.
+//   2. Attach to the VM, find classes by namespace+name / image scan.
+//   3. Spike hook: UnityEngine.Application::get_installerName
+//      -> "com.android.vending" (bypasses the "Thanks for testing!"
+//      anti-sideload popup gate).
+//   4. RECON (new in v2): enumerate every class whose name contains
+//      "Premium" or "Purchase" (plus UnityEngine.Application) — dump
+//      field names/types and method names/param counts to logcat AND
+//      to WorldBoxNative.log in external storage. This replaces the
+//      dump: it reveals the premium entitlement getter/field behind
+//      PremiumElementsChecker / PurchaseListener without dump.cs.
 //
-// Spike hook (milestone 2): UnityEngine.Application::get_installerName
-//   -> "com.android.vending"
-// This is the call behind the "Thanks for testing!" anti-sideload popup
-// (C# Application.installerName -> libunity GetInstallerName -> JNI
-// PackageManager.getInstallerPackageName). If the popup survives this
-// hook, the gate checks something else too (install mode / signature) —
-// the dump (milestone 1) will show the neighboring calls.
-//
-// Premium hook (milestone 3): fill in once dump.cs confirms the exact
-// entitlement getter/field behind PremiumElementsChecker /
-// PurchaseListener. See docs/FEASIBILITY.md.
+// Retrieve the log: enable "All files access" for WorldBox, launch the
+// game ~30 s, then share WorldBoxNative.log from
+//   /storage/emulated/0/Android/data/com.mkarpenko.worldbox/files/
+// or /sdcard/Download/ (whichever got written).
 
 #include <android/log.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "dobby.h"
 
@@ -32,14 +37,16 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 // ---- Minimal IL2CPP API surface (resolved at runtime) --------------------
-// Signatures follow the public il2cpp-api.h. Only what the hooks need.
 typedef struct Il2CppDomain Il2CppDomain;
 typedef struct Il2CppClass Il2CppClass;
 typedef struct Il2CppString Il2CppString;
 typedef struct MethodInfo MethodInfo;
+typedef struct FieldInfo FieldInfo;
+typedef struct Il2CppType Il2CppType;
+typedef struct Il2CppAssembly Il2CppAssembly;
+typedef struct Il2CppImage Il2CppImage;
 
 typedef Il2CppDomain* (*pfn_il2cpp_domain_get)(void);
-typedef const Il2CppClass** (*pfn_il2cpp_domain_get_assemblies_t)(void);
 typedef Il2CppClass* (*pfn_il2cpp_class_from_name_t)(const Il2CppDomain*,
                                                      const char* image,
                                                      const char* name);
@@ -48,20 +55,21 @@ typedef MethodInfo* (*pfn_il2cpp_class_get_method_from_name_t)(
 typedef void* (*pfn_method_get_pointer_t)(MethodInfo*);
 typedef Il2CppString* (*pfn_il2cpp_string_new_t)(const char*);
 typedef void (*pfn_il2cpp_thread_attach_t)(Il2CppDomain*);
-typedef void (*pfn_il2cpp_thread_detach_t)(void*);
-
-// Image lookup: il2cpp_domain_get_assemblies returns Il2CppAssembly**;
-// each assembly's image name is at a stable-ish offset — instead of
-// fingerprinting structs, resolve classes by scanning assemblies via
-// il2cpp_assembly_get_image + il2cpp_image_get_name. Those two are
-// looked up dynamically too; if either is missing we log and bail.
-typedef struct Il2CppAssembly Il2CppAssembly;
-typedef struct Il2CppImage Il2CppImage;
 typedef const Il2CppImage* (*pfn_il2cpp_assembly_get_image_t)(const Il2CppAssembly*);
 typedef const char* (*pfn_il2cpp_image_get_name_t)(const Il2CppImage*);
 typedef const Il2CppAssembly** (*pfn_il2cpp_domain_get_assemblies_t)(size_t*);
-
-typedef const Il2CppClass** (*pfn_domain_get_assemblies_fallback_t)(void);
+typedef size_t (*pfn_il2cpp_image_get_class_count_t)(const Il2CppImage*);
+typedef Il2CppClass* (*pfn_il2cpp_image_get_class_t)(const Il2CppImage*, size_t);
+typedef const char* (*pfn_il2cpp_class_get_name_t)(const Il2CppClass*);
+typedef const char* (*pfn_il2cpp_class_get_namespace_t)(const Il2CppClass*);
+typedef const MethodInfo* (*pfn_il2cpp_class_get_methods_t)(Il2CppClass*, void**);
+typedef const char* (*pfn_il2cpp_method_get_name_t)(const MethodInfo*);
+typedef unsigned int (*pfn_il2cpp_method_get_param_count_t)(const MethodInfo*);
+typedef const Il2CppType* (*pfn_il2cpp_method_get_param_t)(const MethodInfo*, uint32_t);
+typedef FieldInfo* (*pfn_il2cpp_class_get_fields_t)(Il2CppClass*, void**);
+typedef const char* (*pfn_il2cpp_field_get_name_t)(const FieldInfo*);
+typedef const Il2CppType* (*pfn_il2cpp_field_get_type_t)(const FieldInfo*);
+typedef char* (*pfn_il2cpp_type_get_name_t)(const Il2CppType*);
 
 static struct {
     pfn_il2cpp_domain_get domain_get = nullptr;
@@ -72,10 +80,20 @@ static struct {
     pfn_il2cpp_thread_attach_t thread_attach = nullptr;
     pfn_il2cpp_assembly_get_image_t assembly_get_image = nullptr;
     pfn_il2cpp_image_get_name_t image_get_name = nullptr;
-    // domain_get_assemblies has two known ABI shapes across Unity
-    // versions; we try the size_t* form first, then the plain form.
-    pfn_il2cpp_domain_get_assemblies_t domain_get_assemblies_sz = nullptr;
-    pfn_domain_get_assemblies_fallback_t domain_get_assemblies_plain = nullptr;
+    pfn_il2cpp_domain_get_assemblies_t domain_get_assemblies = nullptr;
+    // Recon-only (optional; recon degrades gracefully if missing)
+    pfn_il2cpp_image_get_class_count_t image_get_class_count = nullptr;
+    pfn_il2cpp_image_get_class_t image_get_class = nullptr;
+    pfn_il2cpp_class_get_name_t class_get_name = nullptr;
+    pfn_il2cpp_class_get_namespace_t class_get_namespace = nullptr;
+    pfn_il2cpp_class_get_methods_t class_get_methods = nullptr;
+    pfn_il2cpp_method_get_name_t method_get_name = nullptr;
+    pfn_il2cpp_method_get_param_count_t method_get_param_count = nullptr;
+    pfn_il2cpp_method_get_param_t method_get_param = nullptr;
+    pfn_il2cpp_class_get_fields_t class_get_fields = nullptr;
+    pfn_il2cpp_field_get_name_t field_get_name = nullptr;
+    pfn_il2cpp_field_get_type_t field_get_type = nullptr;
+    pfn_il2cpp_type_get_name_t type_get_name = nullptr;
 } g_api;
 
 static void* resolve(void* handle, const char* name) {
@@ -100,36 +118,86 @@ static bool load_api(void* handle) {
         handle, "il2cpp_assembly_get_image");
     g_api.image_get_name =
         (pfn_il2cpp_image_get_name_t)resolve(handle, "il2cpp_image_get_name");
-    g_api.domain_get_assemblies_sz =
+    g_api.domain_get_assemblies =
         (pfn_il2cpp_domain_get_assemblies_t)resolve(handle, "il2cpp_domain_get_assemblies");
-    // If the export exists, the plain form is the same symbol — the
-    // difference is only in how we call it. Decided by trial in
-    // find_class() below; keep both pointers in sync.
-    g_api.domain_get_assemblies_plain =
-        (pfn_domain_get_assemblies_fallback_t)g_api.domain_get_assemblies_sz;
+    // Recon API (best effort)
+    g_api.image_get_class_count = (pfn_il2cpp_image_get_class_count_t)resolve(
+        handle, "il2cpp_image_get_class_count");
+    g_api.image_get_class =
+        (pfn_il2cpp_image_get_class_t)resolve(handle, "il2cpp_image_get_class");
+    g_api.class_get_name =
+        (pfn_il2cpp_class_get_name_t)resolve(handle, "il2cpp_class_get_name");
+    g_api.class_get_namespace = (pfn_il2cpp_class_get_namespace_t)resolve(
+        handle, "il2cpp_class_get_namespace");
+    g_api.class_get_methods = (pfn_il2cpp_class_get_methods_t)resolve(
+        handle, "il2cpp_class_get_methods");
+    g_api.method_get_name = (pfn_il2cpp_method_get_name_t)resolve(
+        handle, "il2cpp_method_get_name");
+    g_api.method_get_param_count =
+        (pfn_il2cpp_method_get_param_count_t)resolve(
+            handle, "il2cpp_method_get_param_count");
+    g_api.method_get_param = (pfn_il2cpp_method_get_param_t)resolve(
+        handle, "il2cpp_method_get_param");
+    g_api.class_get_fields = (pfn_il2cpp_class_get_fields_t)resolve(
+        handle, "il2cpp_class_get_fields");
+    g_api.field_get_name =
+        (pfn_il2cpp_field_get_name_t)resolve(handle, "il2cpp_field_get_name");
+    g_api.field_get_type =
+        (pfn_il2cpp_field_get_type_t)resolve(handle, "il2cpp_field_get_type");
+    g_api.type_get_name =
+        (pfn_il2cpp_type_get_name_t)resolve(handle, "il2cpp_type_get_name");
     return g_api.domain_get && g_api.class_from_name && g_api.get_method &&
-           g_api.method_get_pointer && g_api.string_new;
+           g_api.method_get_pointer && g_api.string_new &&
+           g_api.domain_get_assemblies;
 }
 
-// Find an Il2CppClass by namespace+name across all loaded assemblies.
-// il2cpp_class_from_name needs an image name, so scan assemblies and
-// try each image until the class resolves.
+// ---- Log sinks: logcat + candidate files ---------------------------------
+static std::vector<FILE*> g_logfiles;
+
+static void open_logfiles() {
+    const char* paths[] = {
+        "/storage/emulated/0/Android/data/com.mkarpenko.worldbox/files/WorldBoxNative.log",
+        "/sdcard/Download/WorldBoxNative.log",
+        "/sdcard/WorldBoxNative.log",
+    };
+    for (const char* p : paths) {
+        FILE* f = fopen(p, "w");
+        if (f) {
+            g_logfiles.push_back(f);
+            LOGI("recon log -> %s", p);
+        }
+    }
+    if (g_logfiles.empty()) LOGE("no writable recon log path (grant All files access?)");
+}
+
+static void rlog(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", buf);
+    for (FILE* f : g_logfiles) {
+        fputs(buf, f);
+        fputc('\n', f);
+        fflush(f);
+    }
+}
+
+// ---- Class lookup ---------------------------------------------------------
 static Il2CppClass* find_class(const char* ns, const char* name) {
     Il2CppDomain* domain = g_api.domain_get();
     if (!domain) return nullptr;
     if (!g_api.assembly_get_image || !g_api.image_get_name ||
-        !g_api.domain_get_assemblies_sz) {
+        !g_api.domain_get_assemblies) {
         LOGE("assembly enumeration unavailable; cannot scan images");
         return nullptr;
     }
     size_t count = 0;
-    const Il2CppAssembly** assemblies =
-        g_api.domain_get_assemblies_sz(&count);
+    const Il2CppAssembly** assemblies = g_api.domain_get_assemblies(&count);
     if (!assemblies || count == 0) {
-        LOGE("domain_get_assemblies(size_t*) returned none; trying plain form");
-        assemblies = g_api.domain_get_assemblies_plain();
-        if (!assemblies) return nullptr;
-        count = 64;  // guess; loop stops at first null entry below
+        LOGE("domain_get_assemblies(size_t*) returned none");
+        return nullptr;
     }
     for (size_t i = 0; i < count; ++i) {
         if (!assemblies[i]) break;
@@ -137,8 +205,6 @@ static Il2CppClass* find_class(const char* ns, const char* name) {
         if (!image) continue;
         const char* image_name = g_api.image_get_name(image);
         if (!image_name) continue;
-        // il2cpp_class_from_name wants the (possibly namespace-qualified)
-        // class name within one image; try qualified, then bare.
         char qualified[256];
         Il2CppClass* klass = nullptr;
         if (ns && ns[0]) {
@@ -147,10 +213,10 @@ static Il2CppClass* find_class(const char* ns, const char* name) {
         }
         if (!klass) klass = g_api.class_from_name(domain, image_name, name);
         if (!klass) continue;
-        LOGI("found class %s::%s in image %s", ns, name, image_name);
+        LOGI("found class %s::%s in image %s", ns ? ns : "", name, image_name);
         return klass;
     }
-    LOGE("class not found: %s::%s", ns, name);
+    LOGE("class not found: %s::%s", ns ? ns : "", name);
     return nullptr;
 }
 
@@ -175,12 +241,8 @@ static Il2CppString* hook_get_installerName(void* thiz, MethodInfo* method) {
 
 static bool install_spike_hook() {
     Il2CppClass* app = find_class("UnityEngine", "UnityEngine.Application");
-    if (!app) {
-        // class_from_name takes the bare name; retry with qualified name
-        // in case the image scan needs it.
-        app = find_class("", "Application");
-        if (!app) return false;
-    }
+    if (!app) app = find_class("", "Application");
+    if (!app) return false;
     void* target = method_pointer(app, "get_installerName", 0);
     if (!target) return false;
     LOGI("hooking get_installerName at %p", target);
@@ -194,9 +256,119 @@ static bool install_spike_hook() {
     return true;
 }
 
+// ---- Recon: enumerate fields/methods of interesting classes --------------
+static bool contains_ci(const char* hay, const char* needle) {
+    if (!hay || !needle) return false;
+    size_t nl = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               (p[i] | 32) == (needle[i] | 32)) {
+            ++i;
+        }
+        if (i == nl) return true;
+    }
+    return false;
+}
+
+static void dump_class(Il2CppClass* klass, const char* image_name) {
+    const char* cname = g_api.class_get_name ? g_api.class_get_name(klass) : "?";
+    const char* cns = g_api.class_get_namespace ? g_api.class_get_namespace(klass) : "";
+    rlog("=== CLASS %s.%s (image %s) ===", cns ? cns : "", cname ? cname : "?",
+         image_name ? image_name : "?");
+    if (g_api.class_get_fields && g_api.field_get_name) {
+        void* iter = nullptr;
+        FieldInfo* field;
+        while ((field = g_api.class_get_fields(klass, &iter)) != nullptr) {
+            const char* fname = g_api.field_get_name(field);
+            char typebuf[128] = "?";
+            if (g_api.field_get_type && g_api.type_get_name) {
+                const Il2CppType* t = g_api.field_get_type(field);
+                char* tn = t ? g_api.type_get_name(t) : nullptr;
+                if (tn) {
+                    snprintf(typebuf, sizeof(typebuf), "%s", tn);
+                }
+            }
+            rlog("  FIELD %s %s", typebuf, fname ? fname : "?");
+        }
+    }
+    if (g_api.class_get_methods && g_api.method_get_name) {
+        void* iter = nullptr;
+        const MethodInfo* method;
+        while ((method = g_api.class_get_methods(klass, &iter)) != nullptr) {
+            const char* mname = g_api.method_get_name(method);
+            unsigned int pc = g_api.method_get_param_count
+                                  ? g_api.method_get_param_count(method)
+                                  : 0;
+            char params[256] = "";
+            if (g_api.method_get_param && g_api.type_get_name) {
+                size_t off = 0;
+                for (unsigned int i = 0; i < pc && off < sizeof(params) - 2; ++i) {
+                    const Il2CppType* t = g_api.method_get_param(method, i);
+                    char* tn = t ? g_api.type_get_name(t) : nullptr;
+                    int n = snprintf(params + off, sizeof(params) - off, "%s%s",
+                                     i ? ", " : "", tn ? tn : "?");
+                    if (n > 0) off += (size_t)n;
+                }
+            }
+            rlog("  METHOD %s(%s) argc=%u", mname ? mname : "?", params, pc);
+        }
+    }
+}
+
+static void run_recon() {
+    open_logfiles();
+    rlog("WorldBoxNative recon start (build 0.51.4-725)");
+    if (!g_api.image_get_class_count || !g_api.image_get_class ||
+        !g_api.class_get_name) {
+        LOGE("recon API unavailable; skipping enumeration");
+        rlog("RECON UNAVAILABLE: image/class enumeration symbols missing");
+        return;
+    }
+    Il2CppDomain* domain = g_api.domain_get();
+    (void)domain;
+    size_t count = 0;
+    const Il2CppAssembly** assemblies = g_api.domain_get_assemblies(&count);
+    if (!assemblies) {
+        rlog("RECON FAILED: no assemblies");
+        return;
+    }
+    // One retry if count looks wrong (ABI variant): cap scan sanely.
+    size_t scanned = 0, dumped = 0;
+    for (size_t a = 0; a < count; ++a) {
+        if (!assemblies[a]) break;
+        const Il2CppImage* image = g_api.assembly_get_image(assemblies[a]);
+        if (!image) continue;
+        const char* image_name = g_api.image_get_name(image);
+        size_t class_count = g_api.image_get_class_count(image);
+        rlog("IMAGE %s classes=%zu", image_name ? image_name : "?",
+             class_count);
+        if (class_count > 100000) {
+            rlog("  (implausible count; skipping image)");
+            continue;
+        }
+        for (size_t i = 0; i < class_count; ++i) {
+            Il2CppClass* klass = g_api.image_get_class(image, i);
+            if (!klass) continue;
+            ++scanned;
+            const char* cname = g_api.class_get_name(klass);
+            const char* cns =
+                g_api.class_get_namespace ? g_api.class_get_namespace(klass) : "";
+            bool interesting =
+                contains_ci(cname, "Premium") || contains_ci(cname, "Purchase") ||
+                (cname && strcmp(cname, "Application") == 0 &&
+                 cns && strcmp(cns, "UnityEngine") == 0);
+            if (interesting) {
+                dump_class(klass, image_name);
+                ++dumped;
+            }
+        }
+    }
+    rlog("RECON DONE scanned=%zu dumped=%zu", scanned, dumped);
+}
+
 // ---- Bootstrap ------------------------------------------------------------
 static void* bootstrap(void*) {
-    // Wait for the game runtime (libil2cpp is dlopened by Unity).
     void* handle = nullptr;
     for (int i = 0; i < 120 && !handle; ++i) {
         handle = dlopen("libil2cpp.so", RTLD_NOLOAD);
@@ -213,13 +385,20 @@ static void* bootstrap(void*) {
     Il2CppDomain* domain = g_api.domain_get();
     if (domain && g_api.thread_attach) g_api.thread_attach(domain);
 
-    // The domain/assemblies may need a few seconds to populate.
-    for (int attempt = 0; attempt < 30; ++attempt) {
-        if (install_spike_hook()) break;
-        LOGI("spike hook attempt %d failed; retrying", attempt);
-        usleep(1000 * 1000);
+    bool hooked = false;
+    for (int attempt = 0; attempt < 30 && !hooked; ++attempt) {
+        hooked = install_spike_hook();
+        if (!hooked) {
+            LOGI("spike hook attempt %d failed; retrying", attempt);
+            usleep(1000 * 1000);
+        }
     }
-    // Milestone 3 hook(s) go here once dump.cs confirms signatures,
+    LOGI("spike hook %s", hooked ? "INSTALLED" : "FAILED after retries");
+
+    // Recon runs regardless of hook state (needs only enumeration API).
+    run_recon();
+
+    // Milestone 3 hook(s) go here once recon confirms signatures,
     // e.g. install_premium_hook().
     return nullptr;
 }

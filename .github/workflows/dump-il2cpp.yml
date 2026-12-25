@@ -106,15 +106,45 @@ jobs:
           mkdir -p dumper && unzip -o dumper.zip -d dumper
           ls -la dumper
 
-      - name: Run Il2CppDumper (best effort)
+      - name: Run Il2CppDumper (best effort + header variants)
         continue-on-error: true
         run: |
           set -uo pipefail
           mkdir -p dump-out
-          dotnet dumper/Il2CppDumper.dll \
-            work-input/libil2cpp.so \
-            work-input/global-metadata.dat \
-            dump-out || echo "Il2CppDumper failed (expected possible: non-standard metadata header)"
+          run_dumper() {
+            # $1 = metadata path, $2 = outdir; succeeds iff dump.cs appears
+            dotnet dumper/Il2CppDumper.dll \
+              work-input/libil2cpp.so "$1" "$2" >/dev/null 2>&1 || true
+            [ -f "$2/dump.cs" ]
+          }
+          echo "Attempt 1: stock metadata"
+          if run_dumper work-input/global-metadata.dat dump-out; then
+            echo "DUMP OK (stock)"
+          else
+            echo "Stock failed — trying header-repair variants (magic + version)"
+            for ver in 24 25 27 29 31; do
+              python3 - "$ver" <<'PYEOF'
+          import struct, sys
+          from pathlib import Path
+          ver = int(sys.argv[1])
+          src = Path('work-input/global-metadata.dat').read_bytes()
+          patched = bytearray(src)
+          patched[0:4] = bytes.fromhex('af1bb1fa')  # standard IL2CPP magic (LE)
+          patched[4:8] = struct.pack('<i', ver)
+          Path(f'work-input/global-metadata-v{ver}.dat').write_bytes(bytes(patched))
+          print(f'wrote variant v{ver}')
+          PYEOF
+              rm -rf "dump-out-v$ver" && mkdir -p "dump-out-v$ver"
+              if run_dumper "work-input/global-metadata-v$ver.dat" "dump-out-v$ver"; then
+                echo "DUMP OK (header variant v$ver)"
+                cp dump-out-v$ver/* dump-out/ || true
+                break
+              else
+                echo "Variant v$ver failed"
+              fi
+            done
+          fi
+          ls -la dump-out || true
 
       - name: Grep dump for hook candidates
         if: always()

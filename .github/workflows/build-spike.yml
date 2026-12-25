@@ -101,6 +101,26 @@ jobs:
           print("injected loadLibrary into", p)
           PYEOF
 
+      - name: Grant recon-log storage permission
+        # The recon log goes to shared storage; MANAGE_EXTERNAL_STORAGE
+        # must be toggled on for the app in Settings (one-time, spike
+        # only). Harmless if never granted (own external-files dir is
+        # still tried first).
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          mf = Path('base-decoded/AndroidManifest.xml')
+          text = mf.read_text()
+          perm = '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>'
+          if 'MANAGE_EXTERNAL_STORAGE' not in text:
+              text = text.replace('</manifest>', perm + '\n</manifest>')
+              mf.write_text(text)
+              print('inserted MANAGE_EXTERNAL_STORAGE permission')
+          else:
+              print('permission already present')
+          PYEOF
+
       - name: Rebuild base APK + prepare split
         run: |
           set -euo pipefail
