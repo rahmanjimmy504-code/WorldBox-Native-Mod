@@ -1,0 +1,145 @@
+name: Build spike APK (WorldBox 0.51.4)
+
+# Milestone 2: NDK-build libworldboxnative.so, apktool-patch the base APK
+# to loadLibrary("worldboxnative") from UnityPlayerActivity, add the .so
+# to the arm64 split, zipalign + sign both, publish a sideload .apks.
+# Manual dispatch only — a spike artifact for on-device testing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apks_url:
+        description: 'Direct-download (dl=1) URL of the WorldBox 0.51.4 APKM (blank = use input/WorldBox_0.51.4-725.apkm)'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    name: Build + sign spike .apks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Android SDK (NDK + build-tools)
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK r26c
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;26.3.11579264" "build-tools;34.0.0" "platform-tools"
+          echo "NDK=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Fetch + extract APKM
+        env:
+          APKS_URL: ${{ inputs.apks_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work-input-src
+          if [ -n "$APKS_URL" ]; then
+            curl -L --fail --retry 3 -o work-input-src/WorldBox_0.51.4-725.apkm "$APKS_URL"
+          else
+            cp input/WorldBox_0.51.4-725.apkm work-input-src/
+          fi
+          python3 scripts/extract-inputs.py \
+            work-input-src/WorldBox_0.51.4-725.apkm work-input
+          ls -la work-input
+
+      - name: Build libworldboxnative.so
+        run: |
+          set -euo pipefail
+          cmake -S mod -B mod/build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24
+          cmake --build mod/build -j2
+          find mod/build -name '*.so' -exec ls -la {} \;
+
+      - name: Fetch apktool
+        run: |
+          set -euo pipefail
+          VERSION=$(gh api repos/iBotPeaches/Apktool/releases/latest \
+            --jq '.tag_name' | sed 's/^v//')
+          echo "apktool $VERSION"
+          curl -L --fail --retry 3 -o apktool.jar \
+            "https://github.com/iBotPeaches/Apktool/releases/download/v${VERSION}/apktool_${VERSION}.jar"
+          java -jar apktool.jar --version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decompile base APK + inject loadLibrary
+        run: |
+          set -euo pipefail
+          java -jar apktool.jar d -f -o base-decoded work-input/base.apk
+          ACTIVITY=$(find base-decoded -path '*com/unity3d/player/UnityPlayerActivity.smali' | head -n1)
+          echo "Activity smali: $ACTIVITY"
+          test -n "$ACTIVITY"
+          python3 - "$ACTIVITY" <<'PYEOF'
+          import re, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          text = p.read_text()
+          inject = (
+              '    const-string v0, "worldboxnative"\n'
+              '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+          )
+          # Insert right after the super call of onCreate(Bundle)V.
+          # Register v0 is overwritten by the const-string, which is safe
+          # only when v0 is dead there — apktool's baksmali keeps the
+          # original register allocation, and the super call's args are
+          # consumed by then. If the spike crashes on launch, move the
+          # injection (see mod/README.md) — loud failure beats silent.
+          m = re.search(
+              r'(\.method[^\n]*onCreate\([^)]*\)V.*?invoke-super[^\n]*\n)',
+              text, re.S)
+          if not m:
+              print("FATAL: onCreate/super-call pattern not found", file=sys.stderr)
+              sys.exit(1)
+          text = text[:m.end()] + inject + text[m.end():]
+          p.write_text(text)
+          print("injected loadLibrary into", p)
+          PYEOF
+
+      - name: Rebuild base APK + prepare split
+        run: |
+          set -euo pipefail
+          java -jar apktool.jar b -f -o base-patched-unsigned.apk base-decoded
+          mkdir -p split-entries/lib/arm64-v8a
+          cp "$(find mod/build -name 'libworldboxnative.so' | head -n1)" \
+            split-entries/lib/arm64-v8a/libworldboxnative.so
+          # Zip-add the .so into a copy of the arm64 split (no apktool
+          # needed: splits are already-compiled resources + libs).
+          cp work-input/split_arm64.apk split-patched-unsigned.apk
+          (cd split-entries && zip -qr "$GITHUB_WORKSPACE/split-patched-unsigned.apk" lib)
+          ls -la *.apk
+
+      - name: Zipalign + sign (throwaway CI key)
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -keystore ci.keystore -alias ci \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android -dname "CN=WorldBox Native Mod CI"
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)
+          for f in base split; do
+            "$ANDROID_HOME/build-tools/$BT/zipalign" -f -p 4 "${f}-patched-unsigned.apk" "${f}-aligned.apk"
+            "$ANDROID_HOME/build-tools/$BT/apksigner" sign \
+              --ks ci.keystore --ks-pass pass:android --key-pass pass:android \
+              --out "${f}-spike.apk" "${f}-aligned.apk"
+            "$ANDROID_HOME/build-tools/$BT/apksigner" verify --verbose "${f}-spike.apk"
+          done
+
+      - name: Bundle .apks + publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p bundle-out
+          cp base-spike.apk bundle-out/base.apk
+          cp split-spike.apk bundle-out/split_config.arm64_v8a.apk
+          (cd bundle-out && zip -r ../worldbox-0.51.4-native-spike.apks .)
+          ls -la worldbox-0.51.4-native-spike.apks
+          gh release create spike-$(date -u +%Y%m%d%H%M%S) \
+            worldbox-0.51.4-native-spike.apks \
+            --title "WorldBox 0.51.4 native spike (installer-spoof hook)" \
+            --notes "Spike build: libworldboxnative.so hooks UnityEngine.Application.get_installerName -> com.android.vending. Throwaway CI signing key — uninstall the Play Store build first, keep Android/data/com.mkarpenko.worldbox/ for saves. Logcat tag: WorldBoxNative."

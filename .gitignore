@@ -1,0 +1,15 @@
+# Build outputs
+/mod/build/
+*.so
+*.apk
+*.apks
+
+# Extracted inputs (large; fetched by workflows instead)
+input/*.apkm
+input/*.apk
+work-input/
+
+# OS / editor noise
+.DS_Store
+.idea/
+*.iml

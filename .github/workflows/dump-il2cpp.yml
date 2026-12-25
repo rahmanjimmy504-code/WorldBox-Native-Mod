@@ -1,0 +1,148 @@
+name: Dump IL2CPP (WorldBox 0.51.4 spike)
+
+# Milestone 1: turn the metadata string evidence into exact signatures.
+# Pushes/PRs only verify the scaffold (extraction script syntax + a
+# hash-verified extraction when the APKM is present under input/).
+# The real dump runs manually via workflow_dispatch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apks_url:
+        description: 'Direct-download (dl=1) URL of the WorldBox 0.51.4 APKM (blank = use input/WorldBox_0.51.4-725.apkm)'
+        required: false
+        default: ''
+  push:
+    paths:
+      - '.github/workflows/dump-il2cpp.yml'
+      - 'scripts/**'
+      - 'tools/**'
+      - 'input/**'
+  pull_request:
+    paths:
+      - '.github/workflows/dump-il2cpp.yml'
+      - 'scripts/**'
+      - 'tools/**'
+      - 'input/**'
+
+jobs:
+  verify:
+    name: Verify scaffold
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Syntax-check scripts
+        run: |
+          python3 -m py_compile scripts/extract-inputs.py tools/strings-dump.py
+          echo "scripts OK"
+
+      - name: Extract inputs if APKM present
+        run: |
+          set -euo pipefail
+          APKM=$(ls input/*.apkm 2>/dev/null | head -n1 || true)
+          if [ -n "$APKM" ]; then
+            python3 scripts/extract-inputs.py "$APKM" work-input
+            ls -la work-input
+          else
+            echo "No APKM under input/ — skipping extraction (dispatch the dump job to verify against hub). "
+          fi
+
+  dump:
+    name: Dump IL2CPP (0.51.4)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Fetch APKM
+        env:
+          APKS_URL: ${{ inputs.apks_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p work-input-src
+          if [ -n "$APKS_URL" ]; then
+            echo "Downloading APKM from provided URL..."
+            curl -L --fail --retry 3 -o work-input-src/WorldBox_0.51.4-725.apkm "$APKS_URL"
+          else
+            cp input/WorldBox_0.51.4-725.apkm work-input-src/
+          fi
+          ls -la work-input-src
+
+      - name: Extract verified inputs
+        run: |
+          set -euo pipefail
+          python3 scripts/extract-inputs.py \
+            work-input-src/WorldBox_0.51.4-725.apkm work-input
+          ls -la work-input
+
+      - name: Strings fallback dump
+        # Always runs: the 0.51.4 metadata header is non-standard, so
+        # Il2CppDumper may refuse it. The string heap is plaintext, so
+        # this artifact (class/field/name candidates + offsets) is the
+        # reliable fallback.
+        run: |
+          set -euo pipefail
+          python3 tools/strings-dump.py \
+            work-input/global-metadata.dat worldbox-strings.txt
+          wc -l worldbox-strings.txt
+          grep -i -E 'premium|purchase|installer' worldbox-strings.txt | head -n 100 || true
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Download Il2CppDumper
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 3 -o dumper.zip \
+            https://github.com/Perfare/Il2CppDumper/releases/download/v6.7.46/Il2CppDumper-net6-v6.7.46.zip
+          mkdir -p dumper && unzip -o dumper.zip -d dumper
+          ls -la dumper
+
+      - name: Run Il2CppDumper (best effort)
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p dump-out
+          dotnet dumper/Il2CppDumper.dll \
+            work-input/libil2cpp.so \
+            work-input/global-metadata.dat \
+            dump-out || echo "Il2CppDumper failed (expected possible: non-standard metadata header)"
+
+      - name: Grep dump for hook candidates
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ -f dump-out/dump.cs ]; then
+            echo "=== Premium / Purchase / Installer candidates ==="
+            grep -n -i -E 'premium|PurchaseListener|installerName|GooglePlayTangle|ProcessPurchase|OnPurchase' \
+              dump-out/dump.cs | head -n 200 || true
+            echo "=== Files ==="
+            ls -lah dump-out
+          else
+            echo "No dump.cs produced — rely on worldbox-strings.txt artifact."
+          fi
+
+      - name: Upload dump artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: il2cpp-dump-0.51.4
+          path: |
+            dump-out/
+          if-no-files-found: warn
+
+      - name: Upload strings fallback artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldbox-strings-0.51.4
+          path: worldbox-strings.txt
+          if-no-files-found: warn
