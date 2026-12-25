@@ -23,14 +23,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Setup Android SDK (NDK + build-tools)
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK r26c
+      - name: Install NDK r26c (preinstalled SDK + sdkmanager)
+        # NOTE: android-actions/setup-android@v3 failed on this runner
+        # image (run 51796335343, step 3). GitHub ubuntu runners ship
+        # the Android SDK preinstalled ($ANDROID_HOME + sdkmanager on
+        # PATH), so go straight to sdkmanager with a cmdline-tools
+        # bootstrap fallback.
         run: |
           set -euo pipefail
+          if ! command -v sdkmanager >/dev/null 2>&1; then
+            echo "sdkmanager not on PATH — bootstrapping cmdline-tools"
+            export ANDROID_HOME="$HOME/android-sdk"
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -L --fail --retry 3 -o /tmp/cmdtools.zip \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/cmdtools.zip -d /tmp/cmdtools-extract
+            mkdir -p "$ANDROID_HOME/cmdline-tools/latest"
+            cp -r /tmp/cmdtools-extract/cmdline-tools/* "$ANDROID_HOME/cmdline-tools/latest/"
+            export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          sdkmanager --version
+          yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "ndk;26.3.11579264" "build-tools;34.0.0" "platform-tools"
           echo "NDK=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          ls "$ANDROID_HOME/ndk/26.3.11579264/build/cmake/"
 
       - name: Fetch + extract APKM
         env:
