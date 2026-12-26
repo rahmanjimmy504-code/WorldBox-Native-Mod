@@ -11,5 +11,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_subdirectory(vendor/Dobby)
 
 add_library(worldboxnative SHARED src/main.cpp)
-target_link_libraries(worldboxnative dobby log dl)
+# Link Dobby STATICALLY: the sideload split ships only
+# libworldboxnative.so; a shared libdobby.so DT_NEEDED would fail to
+# loadLibrary on device. dobby_static is built by vendor/Dobby.
+target_link_libraries(worldboxnative dobby_static log dl)
 target_compile_options(worldboxnative PRIVATE -Wall -Wextra -Wno-unused-parameter)
