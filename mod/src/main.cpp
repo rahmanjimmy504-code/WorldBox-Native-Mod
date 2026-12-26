@@ -25,9 +25,12 @@
 #include <stdarg.h>
 #include <unistd.h>
 
+#include <jni.h>
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "dobby.h"
@@ -35,6 +38,14 @@
 #define LOG_TAG "WorldBoxNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+// Captured in JNI_OnLoad (System.loadLibrary triggers it). Used only to
+// write the recon log into Downloads via MediaStore (no permission needed).
+static JavaVM* g_vm = nullptr;
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
+    g_vm = vm;
+    return JNI_VERSION_1_6;
+}
 
 // ---- Minimal IL2CPP API surface (resolved at runtime) --------------------
 typedef struct Il2CppDomain Il2CppDomain;
@@ -153,6 +164,8 @@ static bool load_api(void* handle) {
 
 // ---- Log sinks: logcat + candidate files ---------------------------------
 static std::vector<FILE*> g_logfiles;
+static std::string g_logbuf;
+static pthread_mutex_t g_logbuf_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void open_logfiles() {
     const char* paths[] = {
@@ -177,6 +190,12 @@ static void rlog(const char* fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", buf);
+    pthread_mutex_lock(&g_logbuf_mutex);
+    if (g_logbuf.size() < 8 * 1024 * 1024) {
+        g_logbuf += buf;
+        g_logbuf += '\n';
+    }
+    pthread_mutex_unlock(&g_logbuf_mutex);
     for (FILE* f : g_logfiles) {
         fputs(buf, f);
         fputc('\n', f);
@@ -233,12 +252,18 @@ static void* method_pointer(Il2CppClass* klass, const char* name, int args) {
 typedef Il2CppString* (*pfn_get_installerName_t)(void* thiz, MethodInfo* method);
 static pfn_get_installerName_t orig_get_installerName = nullptr;
 
+static int g_installer_calls = 0;
 static Il2CppString* hook_get_installerName(void* thiz, MethodInfo* method) {
     Il2CppString* fake = g_api.string_new("com.android.vending");
-    LOGI("get_installerName -> com.android.vending (fake)");
+    int n = __sync_add_and_fetch(&g_installer_calls, 1);
+    if (n <= 5 || n % 50 == 0) {
+        // rlog is defined above; keep this cheap and thread-tolerant.
+        rlog("get_installerName call #%d -> com.android.vending (fake)", n);
+    }
     return fake ? fake : orig_get_installerName(thiz, method);
 }
 
+static bool g_hook_installed = false;
 static bool install_spike_hook() {
     Il2CppClass* app = find_class("UnityEngine", "UnityEngine.Application");
     if (!app) app = find_class("", "Application");
@@ -253,6 +278,7 @@ static bool install_spike_hook() {
         return false;
     }
     LOGI("spike hook installed");
+    g_hook_installed = true;
     return true;
 }
 
@@ -316,9 +342,111 @@ static void dump_class(Il2CppClass* klass, const char* image_name) {
     }
 }
 
+// Write the accumulated log buffer into Downloads via MediaStore.
+// No permission needed on Android 10+ for app-inserted Downloads items.
+// All JNI failures are caught and reported to logcat only.
+static void mediastore_write_log() {
+    if (!g_vm) { LOGE("mediastore: no JavaVM"); return; }
+    JNIEnv* env = nullptr;
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
+        LOGE("mediastore: AttachCurrentThread failed");
+        return;
+    }
+    auto fail = [&](const char* step) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();
+            env->ExceptionClear();
+        }
+        LOGE("mediastore sink failed at: %s", step);
+        g_vm->DetachCurrentThread();
+    };
+    // Context via ActivityThread.currentApplication()
+    jclass atCls = env->FindClass("android/app/ActivityThread");
+    if (!atCls) { fail("FindClass ActivityThread"); return; }
+    jmethodID cam = env->GetStaticMethodID(atCls, "currentApplication",
+                                           "()Landroid/app/Application;");
+    if (!cam) { fail("currentApplication method"); return; }
+    jobject app = env->CallStaticObjectMethod(atCls, cam);
+    if (!app || env->ExceptionCheck()) { fail("currentApplication call"); return; }
+    jclass appCls = env->GetObjectClass(app);
+    jmethodID getCR = env->GetMethodID(appCls, "getContentResolver",
+                                       "()Landroid/content/ContentResolver;");
+    if (!getCR) { fail("getContentResolver method"); return; }
+    jobject cr = env->CallObjectMethod(app, getCR);
+    if (!cr || env->ExceptionCheck()) { fail("getContentResolver call"); return; }
+    // MediaStore.Downloads.EXTERNAL_CONTENT_URI
+    jclass dlCls = env->FindClass("android/provider/MediaStore$Downloads");
+    if (!dlCls) { fail("FindClass MediaStore$Downloads"); return; }
+    jfieldID uriFid = env->GetStaticFieldID(dlCls, "EXTERNAL_CONTENT_URI",
+                                            "Landroid/net/Uri;");
+    if (!uriFid) { fail("EXTERNAL_CONTENT_URI field"); return; }
+    jobject downloadsUri = env->GetStaticObjectField(dlCls, uriFid);
+    if (!downloadsUri || env->ExceptionCheck()) { fail("EXTERNAL_CONTENT_URI get"); return; }
+    // ContentValues
+    jclass cvCls = env->FindClass("android/content/ContentValues");
+    if (!cvCls) { fail("FindClass ContentValues"); return; }
+    jmethodID cvCtor = env->GetMethodID(cvCls, "<init>", "()V");
+    jmethodID cvPut = env->GetMethodID(cvCls, "put",
+        "(Ljava/lang/String;Ljava/lang/String;)V");
+    if (!cvCtor || !cvPut) { fail("ContentValues methods"); return; }
+    jobject cv = env->NewObject(cvCls, cvCtor);
+    if (!cv || env->ExceptionCheck()) { fail("ContentValues new"); return; }
+    auto putStr = [&](const char* k, const char* v) {
+        jstring jk = env->NewStringUTF(k);
+        jstring jv = env->NewStringUTF(v);
+        env->CallVoidMethod(cv, cvPut, jk, jv);
+        env->DeleteLocalRef(jk);
+        env->DeleteLocalRef(jv);
+    };
+    putStr("display_name", "WorldBoxNative-mediastore.log");
+    putStr("mime_type", "text/plain");
+    putStr("relative_path", "Download");
+    if (env->ExceptionCheck()) { fail("ContentValues put"); return; }
+    // resolver.insert(uri, values)
+    jclass crCls = env->GetObjectClass(cr);
+    jmethodID insertM = env->GetMethodID(crCls, "insert",
+        "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;");
+    if (!insertM) { fail("insert method"); return; }
+    jobject itemUri = env->CallObjectMethod(cr, insertM, downloadsUri, cv);
+    if (!itemUri || env->ExceptionCheck()) { fail("insert call"); return; }
+    // resolver.openOutputStream(uri)
+    jmethodID openM = env->GetMethodID(crCls, "openOutputStream",
+        "(Landroid/net/Uri;)Ljava/io/OutputStream;");
+    if (!openM) { fail("openOutputStream method"); return; }
+    jobject os = env->CallObjectMethod(cr, openM, itemUri);
+    if (!os || env->ExceptionCheck()) { fail("openOutputStream call"); return; }
+    jclass osCls = env->GetObjectClass(os);
+    jmethodID writeM = env->GetMethodID(osCls, "write", "([B)V");
+    jmethodID flushM = env->GetMethodID(osCls, "flush", "()V");
+    jmethodID closeM = env->GetMethodID(osCls, "close", "()V");
+    if (!writeM) { fail("OutputStream.write method"); return; }
+    std::string snapshot;
+    pthread_mutex_lock(&g_logbuf_mutex);
+    snapshot = g_logbuf;
+    pthread_mutex_unlock(&g_logbuf_mutex);
+    const size_t CH = 8192;
+    for (size_t off = 0; off < snapshot.size(); off += CH) {
+        size_t n = snapshot.size() - off < CH ? snapshot.size() - off : CH;
+        jbyteArray chunk = env->NewByteArray((jsize)n);
+        env->SetByteArrayRegion(chunk, 0, (jsize)n, (const jbyte*)(snapshot.data() + off));
+        env->CallVoidMethod(os, writeM, chunk);
+        env->DeleteLocalRef(chunk);
+        if (env->ExceptionCheck()) { fail("write call"); return; }
+    }
+    if (flushM) env->CallVoidMethod(os, flushM);
+    if (closeM) env->CallVoidMethod(os, closeM);
+    if (env->ExceptionCheck()) { fail("flush/close"); return; }
+    LOGI("mediastore sink: wrote %zu bytes to Downloads/WorldBoxNative-mediastore.log",
+         snapshot.size());
+    rlog("MEDIASTORE_SINK_OK bytes=%zu", snapshot.size());
+    g_vm->DetachCurrentThread();
+}
+
 static void run_recon() {
     open_logfiles();
     rlog("WorldBoxNative recon start (build 0.51.4-725)");
+    rlog("SPIKE_HOOK_INSTALLED=%d", g_hook_installed ? 1 : 0);
+    rlog("INSTALLER_CALLS_AT_RECON=%d", g_installer_calls);
     if (!g_api.image_get_class_count || !g_api.image_get_class ||
         !g_api.class_get_name) {
         LOGE("recon API unavailable; skipping enumeration");
@@ -356,6 +484,8 @@ static void run_recon() {
                 g_api.class_get_namespace ? g_api.class_get_namespace(klass) : "";
             bool interesting =
                 contains_ci(cname, "Premium") || contains_ci(cname, "Purchase") ||
+                contains_ci(cname, "Test") || contains_ci(cname, "License") ||
+                contains_ci(cname, "Install") || contains_ci(cname, "Verif") ||
                 (cname && strcmp(cname, "Application") == 0 &&
                  cns && strcmp(cns, "UnityEngine") == 0);
             if (interesting) {
@@ -365,6 +495,8 @@ static void run_recon() {
         }
     }
     rlog("RECON DONE scanned=%zu dumped=%zu", scanned, dumped);
+    rlog("INSTALLER_CALLS_TOTAL=%d", g_installer_calls);
+    mediastore_write_log();
 }
 
 // ---- Bootstrap ------------------------------------------------------------
@@ -394,6 +526,8 @@ static void* bootstrap(void*) {
         }
     }
     LOGI("spike hook %s", hooked ? "INSTALLED" : "FAILED after retries");
+    // NOTE: g_logfiles not open yet here; recon log re-states the result
+    // via these persistent globals on its first lines (see run_recon).
 
     // Recon runs regardless of hook state (needs only enumeration API).
     run_recon();
