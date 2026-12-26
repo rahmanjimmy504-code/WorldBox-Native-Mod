@@ -165,21 +165,36 @@ jobs:
           from pathlib import Path
           mf = Path('base-decoded/AndroidManifest.xml')
           text = mf.read_text()
-          text, n = re.subn(r'android:targetSdkVersion="[^"]*"',
-                            'android:targetSdkVersion="29"', text, count=1)
-          print(f'targetSdkVersion replacements: {n}')
-          if n == 0:
-              print('FATAL: targetSdkVersion attribute not found in manifest', file=sys.stderr)
+          applied = False
+          for pat in (r'android:targetSdkVersion\s*=\s*"[^"]*"',
+                      r"android:targetSdkVersion\s*=\s*'[^']*'",
+                      r'targetSdkVersion\s*=\s*"[^"]*"',
+                      r"targetSdkVersion\s*=\s*'[^']*'"):
+              text2, n = re.subn(pat, 'android:targetSdkVersion="29"', text, count=1)
+              if n:
+                  text = text2
+                  applied = True
+                  print('manifest targetSdkVersion patched via:', pat)
+                  break
+          yml = Path('base-decoded/apktool.yml')
+          if yml.exists():
+              yt = yml.read_text()
+              yt2, n2 = re.subn(r"(targetSdkVersion:\s*)'?[0-9]+'?",
+                                r"\g<1>'29'", yt)
+              if n2:
+                  yml.write_text(yt2)
+                  applied = True
+                  print('apktool.yml targetSdkVersion patched')
+              else:
+                  print('apktool.yml sdk lines:', [l.strip() for l in yt.splitlines() if 'Sdk' in l][:6])
+          if not applied:
+              print('FATAL: no targetSdkVersion found in manifest or apktool.yml', file=sys.stderr)
+              print('\n'.join(text.splitlines()[:25]), file=sys.stderr)
               sys.exit(1)
           if 'requestLegacyExternalStorage' not in text:
               text = text.replace('<application',
                                   '<application android:requestLegacyExternalStorage="true"', 1)
               print('added requestLegacyExternalStorage')
-          # Legacy external storage still needs the runtime Storage
-          # permission declared + granted (Settings > Apps > WorldBox >
-          # Permissions > Storage). Declare both read/write here; the
-          # MANAGE_EXTERNAL_STORAGE permission from the earlier step is
-          # kept as a bonus for devices that allow granting it.
           for perm in ('WRITE_EXTERNAL_STORAGE', 'READ_EXTERNAL_STORAGE'):
               tag = f'<uses-permission android:name="android.permission.{perm}"/>'
               if perm not in text:
@@ -187,8 +202,8 @@ jobs:
                   print(f'added {perm}')
           mf.write_text(text)
           for line in text.splitlines():
-              if 'targetSdkVersion' in line or 'requestLegacyExternalStorage' in line:
-                  print('MANIFEST:', line.strip()[:200])
+              if 'targetSdkVersion' in line or 'requestLegacyExternalStorage' in line or 'EXTERNAL_STORAGE' in line:
+                  print('MANIFEST:', line.strip()[:220])
           PYEOF
 
       - name: Rebuild base APK + prepare split
