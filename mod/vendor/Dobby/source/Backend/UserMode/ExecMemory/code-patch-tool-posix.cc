@@ -1,6 +1,6 @@
 
 #include "dobby/dobby_internal.h"
-#include "core/arch/Cpu.h"
+// vendored patch: removed stale #include "core/arch/Cpu.h" (header no longer exists upstream; nothing in this file uses it)
 
 #include <unistd.h>
 #include <sys/mman.h>
