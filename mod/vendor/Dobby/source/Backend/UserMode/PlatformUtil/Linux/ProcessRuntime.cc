@@ -14,7 +14,7 @@
 #define LINE_MAX 2048
 
 static bool memory_region_comparator(MemRange a, MemRange b) {
-  return (a.start < b.start);
+  return (a.start() < b.start()); // vendored patch: MemRange::start is a method (field start_)
 }
 
 stl::vector<MemRegion> regions;

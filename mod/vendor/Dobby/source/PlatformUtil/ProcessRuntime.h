@@ -5,6 +5,7 @@
 
 struct RuntimeModule {
   void *base;
+  void *load_address; // vendored patch: used by PlatformUtil/Linux/ProcessRuntime.cc
   char path[1024];
 };
 

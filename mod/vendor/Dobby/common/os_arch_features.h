@@ -5,6 +5,10 @@
 #include "pac_kit.h"
 
 #include "PlatformUnifiedInterface/platform.h"
+#if defined(ANDROID)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #if defined(__arm64e__) && __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -36,10 +40,15 @@ template <typename T> inline T arm64e_pac_strip_and_sign(T &addr) {
 namespace android {
 inline void make_memory_readable(void *address, size_t size) {
 #if defined(ANDROID)
-  auto page = (void *)ALIGN_FLOOR(address, OSMemory::PageSize());
-  if (!OSMemory::SetPermission(page, OSMemory::PageSize(), kReadExecute)) {
-    return;
-  }
+  // Vendored patch (NDK r26 build): OSMemory/kReadExecute are defined
+  // further down platform.h, but this header is included first via
+  // platform.h -> dobby/common.h, so they are undeclared here. Use
+  // mprotect directly — equivalent semantics on Bionic.
+  long ps = sysconf(_SC_PAGESIZE);
+  if (ps <= 0) ps = 4096;
+  auto page = (void *)ALIGN_FLOOR(address, (size_t)ps);
+  mprotect(page, (size_t)ps, PROT_READ | PROT_EXEC);
+  (void)size;
 #endif
 }
 } // namespace android
