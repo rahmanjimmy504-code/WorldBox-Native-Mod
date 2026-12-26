@@ -152,6 +152,29 @@ jobs:
               print('permission already present')
           PYEOF
 
+      - name: Enable legacy external storage (spike only)
+        # requestLegacyExternalStorage is honored only when targetSdk<=29.
+        # Lowering targetSdkVersion in the spike manifest lets the mod's
+        # plain fopen("/sdcard/Download/WorldBoxNative.log") succeed with
+        # no permissions — the log-retrieval channel that actually works
+        # on the test device. Sideload spike only; never for release.
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import re
+          from pathlib import Path
+          mf = Path('base-decoded/AndroidManifest.xml')
+          text = mf.read_text()
+          text, n = re.subn(r'android:targetSdkVersion="[^"]*"',
+                            'android:targetSdkVersion="29"', text, count=1)
+          print(f'targetSdkVersion replacements: {n}')
+          if 'requestLegacyExternalStorage' not in text:
+              text = text.replace('<application',
+                                  '<application android:requestLegacyExternalStorage="true"', 1)
+              print('added requestLegacyExternalStorage')
+          mf.write_text(text)
+          PYEOF
+
       - name: Rebuild base APK + prepare split
         run: |
           set -euo pipefail

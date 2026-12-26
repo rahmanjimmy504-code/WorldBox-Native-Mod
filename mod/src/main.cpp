@@ -346,7 +346,8 @@ static void dump_class(Il2CppClass* klass, const char* image_name) {
 // No permission needed on Android 10+ for app-inserted Downloads items.
 // All JNI failures are caught and reported to logcat only.
 static void mediastore_write_log() {
-    if (!g_vm) { LOGE("mediastore: no JavaVM"); return; }
+    rlog("MEDIASTORE_SINK_START bytes_so_far=%zu", g_logbuf.size());
+    if (!g_vm) { LOGE("mediastore: no JavaVM"); rlog("MEDIASTORE_SINK_FAIL step=no_JavaVM"); return; }
     JNIEnv* env = nullptr;
     if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) {
         LOGE("mediastore: AttachCurrentThread failed");
@@ -358,6 +359,7 @@ static void mediastore_write_log() {
             env->ExceptionClear();
         }
         LOGE("mediastore sink failed at: %s", step);
+        rlog("MEDIASTORE_SINK_FAIL step=%s", step);
         g_vm->DetachCurrentThread();
     };
     // Context via ActivityThread.currentApplication()
