@@ -56,9 +56,11 @@ add TMP_REG_0, TMP_REG_0, cdecl(common_closure_bridge_handler)@PAGEOFF
 #else
 // ELF (Android/Linux): @PAGE/@PAGEOFF are Mach-O modifiers that newer
 // LLVM IAS (NDK r26 / Clang 17) rejects with "invalid symbol kind for
-// ADRP relocation". Plain adrp + :lo12: is the ELF spelling.
-adrp TMP_REG_0, cdecl(common_closure_bridge_handler)
-add TMP_REG_0, TMP_REG_0, :lo12:cdecl(common_closure_bridge_handler)
+// ADRP relocation". Plain adrp + :lo12: assembles but fails at link
+// against a global in a shared lib (needs GOT-relative access), so use
+// the :got:/:got_lo12: form clang itself emits for PIC code.
+adrp TMP_REG_0, :got:cdecl(common_closure_bridge_handler)
+ldr TMP_REG_0, [TMP_REG_0, :got_lo12:cdecl(common_closure_bridge_handler)]
 #endif
 blr TMP_REG_0
 
